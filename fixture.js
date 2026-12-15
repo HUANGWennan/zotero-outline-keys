@@ -71,6 +71,24 @@ startup = async function(...args) {
     assert(guide() && !v.dom.contains(guide()) && guide().style.pointerEvents==="none","guide must be outside editable note");
     const stepAt=(a,b)=>rails().some(([x,y1,y2])=>Math.abs(y1-(a.bottom+2))<1 && y2>=b.bottom-1);
     const math0=v.dom.querySelector("math-display")?.getBoundingClientRect();
+    const foldButton=(view,name)=>Array.from(view.dom.ownerDocument.querySelectorAll('button[aria-expanded]')).find(b=>b.getAttribute('aria-label')?.endsWith(" "+name));
+    const beforeFold=v.state.doc;
+    const bChild=outlineBlocks(beforeFold).find(a=>a.node.textContent==="B child");
+    v.dispatch(v.state.tr.setSelection(v.state.selection.constructor.create(beforeFold,bChild.at+1)));
+    const clickFold=(view,name)=>{
+      const b=foldButton(view,name);
+      assert(b,"Missing triangle "+name);
+      const r=b.getBoundingClientRect();
+      assert(view.dom.ownerDocument.elementFromPoint(r.left+r.width/2,r.top+r.height/2)?.isSameNode(b),"triangle covered "+name);
+      b.click();
+    };
+    clickFold(v,"B child");
+    assert(!v.dom.querySelector("img").getBoundingClientRect().height,"image still visible");
+    clickFold(v,"B");
+    assert(!y("B child").height&&!v.dom.querySelector("math-display").getBoundingClientRect().height&&y("C").height&&y("A").height,"branch boundary");
+    assert(v.state.selection.$from.parent.textContent==="B","hidden caret");
+    clickFold(v,"B");
+    assert(y("B child").height&&v.dom.querySelector("img").getBoundingClientRect().height&&beforeFold.eq(v.state.doc),"restore all");
     assert(!rails().some(([x])=>x<headingX("文献总结 · fixture")),"document title still has an outer guide");
     assert(math0 && stepAt(y("B"),math0) && stepAt(y("B"),y("B child")),"continuous guide did not cross formula to its descendants: "+path());
     assert(rails().some(([x,y1,y2])=>Math.abs(y1-(y("B").bottom+2))<1 && y2<y("C").top),"branch guide did not stop before next sibling");
@@ -90,6 +108,23 @@ startup = async function(...args) {
     await stage("Before key events");
     const m=formula();
     assert(m && m.includes('lambda'), 'formula missing '+JSON.stringify(outline()));
+    const originalDoc=v.state.doc;
+    const shortcut={metaKey:true,shiftKey:true};
+    assert(clickKey('B','ArrowUp',shortcut),'Cmd Shift Up not handled');
+    assert(equal(levels().slice(1),[[2,'B'],[3,'B child'],[2,'A'],[2,'C']]),'up did not move whole branch');
+    assert(v.state.selection.$from.parent.textContent==='B','caret not retained');
+    assert(clickKey('B','ArrowUp',shortcut),'first sibling boundary not consumed');
+    assert(equal(levels().slice(1),[[2,'B'],[3,'B child'],[2,'A'],[2,'C']]),'first sibling crossed title');
+    assert(clickKey('B child','ArrowDown',shortcut),'child boundary not consumed');
+    assert(equal(levels().slice(1),[[2,'B'],[3,'B child'],[2,'A'],[2,'C']]),'child crossed parent boundary');
+    assert(clickKey('B','ArrowDown',shortcut),'Cmd Shift Down not handled');
+    assert(v.state.doc.eq(originalDoc),'round-trip changed branch content');
+    const caret=v.state.selection.$from;
+    v.dispatch(v.state.tr.setSelection(v.state.selection.constructor.create(v.state.doc,caret.pos+1)));
+    assert(keyAtCaret('ArrowDown',shortcut),'Cmd Shift Down from end not handled');
+    assert(v.state.selection.$from.parent.textContent==='B' && v.state.selection.$from.parentOffset===1,'caret offset lost');
+    assert(keyAtCaret('ArrowUp',shortcut),'Cmd Shift Up restore not handled');
+    assert(v.state.doc.eq(originalDoc),'round-trip lost formula, annotation or image');
     assert(clickKey('B','Tab'), 'Tab did not fire');
     assert(equal(levels().slice(1),[[2,'A'],[3,'B'],[4,'B child'],[2,'C']]),'nest branch');
     const step=headingX("B")-baseX;
@@ -102,7 +137,22 @@ startup = async function(...args) {
     assert(Math.abs(headingX("B")-baseX)<1 && Math.abs(headingX("B child")-childX)<1, "Shift+Tab did not restore visual indent");
     await Zotero.Promise.delay(110);
     assert(stepAt(y("B"),y("B child")),"guide did not refresh after Shift+Tab: "+path());
-    assert(clickKey('B','Enter'), 'Enter did not fire');
+    // Test a split within formatted content, with descendants and embedded content.
+    const beforeSplit=v.state.doc;
+    const bBlock=outlineBlocks(beforeSplit).find(b=>b.level===2 && b.node.textContent==='B');
+    const atSplit=bBlock.at+2;
+    const marks=new w.Array(); marks.push(v.state.schema.marks.strong.create());
+    v.dispatch(v.state.tr.insert(atSplit,v.state.schema.text('后半段',marks)));
+    v.dispatch(v.state.tr.setSelection(v.state.selection.constructor.create(v.state.doc,atSplit)));
+    assert(keyAtCaret('Enter'),'mid-heading Enter not handled');
+    assert(equal(levels().slice(1),[[2,'A'],[2,'B'],[3,'B child'],[2,'后半段'],[2,'C']]),'mid-heading Enter did not split after descendants');
+    assert(v.state.selection.$from.parent.textContent==='后半段' && v.state.selection.$from.parentOffset===0,'caret not at new sibling start');
+    assert(v.state.selection.$from.parent.firstChild.marks.some(m=>m.type.name==='strong'),'split lost formatting');
+    const newBlock=outlineBlocks(v.state.doc).find(b=>b.level===2 && b.node.textContent==='后半段');
+    v.dispatch(v.state.tr.delete(newBlock.at,newBlock.at+newBlock.node.nodeSize));
+    assert(v.state.doc.eq(beforeSplit),'split changed unrelated content');
+    v.dispatch(v.state.tr.setSelection(v.state.selection.constructor.create(v.state.doc,atSplit)));
+    assert(keyAtCaret('Enter'), 'end-heading Enter did not fire');
     assert(equal(levels().slice(1),[[2,'A'],[2,'B'],[3,'B child'],[2,''],[2,'C']]),'Enter inserted above children');
     assert(formula()===m,'formula changed');
     v.dispatch(v.state.tr.insertText('B sibling'));
@@ -141,6 +191,25 @@ startup = async function(...args) {
     assert(dt2.types.includes(MIME),'selected heading drag did not register branch');
     fire(toEl,'drop',{dataTransfer:dt2,clientY:toEl.getBoundingClientRect().bottom+2});
     assert(equal(levels().slice(1),[[2,'A'],[2,'B'],[3,'B child'],[2,'C'],[3,'plain paragraph'],[2,'B sibling']]),'whole heading text drag');
+    // Drop onto the middle of a heading to nest, then into a gap to lift.
+    const originalDragDoc=v.state.doc;
+    fire(headingEl('B sibling'),'mousemove');
+    const dt3=new w.DataTransfer();
+    fire(grip,'dragstart',{dataTransfer:dt3});
+    const childTarget=headingEl('B child'), childRect=childTarget.getBoundingClientRect();
+    fire(childTarget,'dragover',{dataTransfer:dt3,clientY:(childRect.top+childRect.bottom)/2});
+    fire(childTarget,'drop',{dataTransfer:dt3,clientY:(childRect.top+childRect.bottom)/2});
+    assert(equal(levels().slice(1),[[2,'A'],[2,'B'],[3,'B child'],[4,'B sibling'],[2,'C'],[3,'plain paragraph']]),'cross-level middle drop failed');
+    fire(headingEl('B sibling'),'mousemove');
+    const dt4=new w.DataTransfer();fire(grip,'dragstart',{dataTransfer:dt4});
+    const cRect=headingEl('C').getBoundingClientRect();
+    fire(v.dom,'drop',{dataTransfer:dt4,clientX:cRect.left,clientY:cRect.top-1});
+    assert(equal(levels().slice(1),[[2,'A'],[2,'B'],[3,'B child'],[2,'B sibling'],[2,'C'],[3,'plain paragraph']]),'gap drop failed');
+    fire(headingEl('B sibling'),'mousemove');
+    const dt5=new w.DataTransfer();fire(grip,'dragstart',{dataTransfer:dt5});
+    const plain=headingEl('C').getBoundingClientRect();
+    fire(headingEl('C'),'drop',{dataTransfer:dt5,clientY:plain.bottom+2});
+    assert(v.state.doc.eq(originalDragDoc),'cross-level round trip changed content');
     if(Zotero.BetterNotes?.api?.editor){
       hookBetterNotes();
       assert(bnHook && Zotero.BetterNotes.api.editor.moveHeading===bnHook.fn,'Better Notes hook not active');
@@ -149,6 +218,7 @@ startup = async function(...args) {
       const tree=await Zotero.BetterNotes.api.note.getNoteTree(n);
       const model=name=>tree.first(node=>node.model.name===name);
       assert(model('B')&&model('C'),'Better Notes outline cannot find fixture headings');
+      model('B').model.lineIndex+=100; // saved HTML indices may not equal live block offsets
       Zotero.BetterNotes.api.editor.moveHeading(e,model('B'),model('C'),'after');
       assert(equal(levels().slice(1),[[2,'A'],[2,'C'],[3,'plain paragraph'],[2,'B'],[3,'B child'],[2,'B sibling']]),'Better Notes drag did not move branch');
     }
@@ -198,12 +268,12 @@ startup = async function(...args) {
     // The native editor may itself handle Tab; the outline handler must ignore ordinary notes.
     assert(!browserKey(ee,offView,{key:"Enter",shiftKey:true}),"ordinary editor Shift+Enter intercepted");
     assert(!enabled(off,offView),'ordinary note was opted in');
-    const cr=new Zotero.Collection(); cr.libraryID=Zotero.Libraries.userLibraryID; cr.name="Demo";await cr.saveTx();
-    const blank=new Zotero.Item("note"); blank.libraryID=cr.libraryID; blank.setCollections([cr.id]); blank.addTag(TAG);
+    const cr=new Zotero.Collection(); cr.libraryID=Zotero.Libraries.userLibraryID; cr.name="Sample";await cr.saveTx();
+    const blank=new Zotero.Item("note"); blank.libraryID=cr.libraryID; blank.setCollections([cr.id]);blank.addTag(TAG);
     blank.setNote('<div data-schema-version="9"><p>new course paragraph</p><p>next topic</p></div>');await blank.saveTx();
     const ce=await Zotero.Notes.open(blank.id);await ce._initPromise;await Zotero.Promise.delay(80);
     const cw=ce._iframeWindow.wrappedJSObject, cv=cw._currentEditorInstance._editorCore.view;
-    assert(enabled(blank,cv),"tagged note should opt in");
+    assert(enabled(blank,cv),"tagged sample note should opt in");
     const setTab=pos=>{
       cv.dispatch(cv.state.tr.setSelection(cv.state.selection.constructor.create(cv.state.doc,pos)));
       const ev=new cw.KeyboardEvent("keydown",Components.utils.cloneInto({key:"Tab",bubbles:true,cancelable:true},ce._iframeWindow));
@@ -215,6 +285,51 @@ startup = async function(...args) {
     const newTree=await Zotero.BetterNotes.api.note.getNoteTreeFlattened(blank);
     assert(newTree.some(v=>v.model.name==="new course paragraph"&&v.model.level===1),"course root missing from Better Notes map");
     assert(newTree.some(v=>v.model.name==="next topic"&&v.model.level===2),"Tab child missing from Better Notes map");
+    const deep=new Zotero.Item("note");deep.libraryID=Zotero.Libraries.userLibraryID;
+    deep.setNote('<div data-schema-version="9"><h1>文献总结 · deep</h1><h5>Parent</h5><h6>First</h6><h6 id="existing-anchor">Second</h6><h6>Third</h6></div>');await deep.saveTx();
+    const de=await Zotero.Notes.open(deep.id);await de._initPromise;await Zotero.Promise.delay(100);
+    const dw=de._iframeWindow.wrappedJSObject,dv=dw._currentEditorInstance._editorCore.view;
+    const deepKey=(name,key,extra={},offset=0)=>{
+      const b=outlineBlocks(dv.state.doc).find(x=>x.node.textContent===name);
+      assert(b,"missing deep node "+name);
+      dv.dispatch(dv.state.tr.setSelection(dv.state.selection.constructor.create(dv.state.doc,b.at+1+offset)));
+      const ev=new dw.KeyboardEvent("keydown",Components.utils.cloneInto({key,bubbles:true,cancelable:true,...extra},de._iframeWindow));
+      dv.dispatchEvent(ev);assert(ev.defaultPrevented,"deep key not handled "+key);
+    };
+    const depthOf=name=>outlineBlocks(dv.state.doc).find(x=>x.node.textContent===name)?.level;
+    deepKey("Second","Tab");assert(depthOf("Second")===7,"H6 cannot indent to H7");
+    assert(outlineBlocks(dv.state.doc).find(x=>x.node.textContent==="Second").node.attrs.id==="zoutline-depth-7--existing-anchor","anchor not retained");
+    deepKey("Second","Enter",{},6);dv.dispatch(dv.state.tr.insertText("Fourth"));
+    assert(depthOf("Fourth")===7,"deep Enter did not make sibling");
+    deepKey("Fourth","Tab");assert(depthOf("Fourth")===8,"H7 cannot indent to H8");
+    await Zotero.Promise.delay(120);clickFold(dv,"First");assert(!dv.dom.querySelector("#zoutline-depth-7--existing-anchor").getBoundingClientRect().height,"deep fold");clickFold(dv,"First");
+    deepKey("Fourth","Tab",{shiftKey:true});assert(depthOf("Fourth")===7,"deep Shift Tab failed");
+    deepKey("Fourth","ArrowUp",{metaKey:true,shiftKey:true});
+    assert(outlineBlocks(dv.state.doc).filter(x=>x.level===7).map(x=>x.node.textContent).join(",")==="Fourth,Second","deep move failed");
+    deepKey("Fourth","ArrowDown",{metaKey:true,shiftKey:true});
+    await Zotero.Promise.delay(120);
+    const dEl=t=>Array.from(dv.dom.children).find(x=>x.textContent===t);
+    assert(dEl("Second").getBoundingClientRect().left>dEl("First").getBoundingClientRect().left,"deep visual indentation missing");
+    de.saveSync();
+    for(let j=0;j<60&&!deep.getNote().includes("zoutline-depth-7--existing-anchor");j++)await Zotero.Promise.delay(80);
+    assert(deep.getNote().includes("zoutline-depth-7--existing-anchor"),"depth marker not saved");
+    const dtree=await Zotero.BetterNotes.api.note.getNoteTree(deep);
+    const dm=t=>dtree.first(x=>x.model.name===t);
+    assert(dm("Second").model.level===7&&dm("Second").parent.model.name==="First","Better Notes H7 hierarchy wrong");
+    Zotero.BetterNotes.api.editor.moveHeading(de,dm("Fourth"),dm("Second"),"child");
+    assert(depthOf("Fourth")===8,"Better Notes deep move did not nest H8");
+    deepKey("Fourth","Tab",{shiftKey:true});
+    assert(depthOf("Fourth")===7,"lift after Better Notes deep move failed");
+    const df=await Zotero.BetterNotes.api.note.getNoteTreeFlattened(deep);
+    assert(df.some(x=>x.model.level===7&&x.model.name==="Fourth"),"Better Notes flattened omitted H7");
+    const reopened=new Zotero.Item("note");reopened.libraryID=deep.libraryID;reopened.setNote(deep.getNote());await reopened.saveTx();
+    const re=await Zotero.Notes.open(reopened.id);await re._initPromise;await Zotero.Promise.delay(100);
+    const rv=re._iframeWindow.wrappedJSObject._currentEditorInstance._editorCore.view;
+    assert(outlineBlocks(rv.state.doc).some(x=>x.level===7&&x.node.textContent==="Second"),"depth lost on reparse");
+    deepKey("Second","Tab",{shiftKey:true});assert(depthOf("Second")===6,"H7 cannot lift to H6");
+    assert(outlineBlocks(dv.state.doc).find(x=>x.node.textContent==="Second").node.attrs.id==="existing-anchor","original anchor not restored");
+    deepKey("Second","Tab");await Zotero.Promise.delay(120);clickFold(dv,"First");deepKey("First","Enter",{},5);await Zotero.Promise.delay(90);assert(depthOf("Second")===7&&dv.state.selection.$from.parent.attrs.level===6&&!Array.from(dv.dom.children).find(el=>el.textContent==="Second").getBoundingClientRect().height,"Enter while closed");
+    await stage("Verified extended depth, persistence, and Better Notes tree");
     await IOUtils.writeUTF8(PathUtils.join(PathUtils.profileDir,'result.txt'),'ok '+JSON.stringify({version:Zotero.version,betterNotesHook:!!bnHook,dragGrip:true,wholeTitleDrag:true,events,stored}));
   } catch(e) {
     await IOUtils.writeUTF8(PathUtils.join(PathUtils.profileDir,'result.txt'),'error '+e.stack+' '+e.message);

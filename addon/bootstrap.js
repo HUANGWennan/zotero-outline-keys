@@ -6,6 +6,19 @@ let oldRegister, oldUnregister, register, unregister;
 let running = false;
 let bnHook;
 const MIME = "application/x-zotero-outline-branch";
+const MAX_DEPTH=64;
+const DEPTH_ID=/^zoutline-depth-([0-9]+)--(.*)$/;
+function logicalDepth(level,id) {
+  const m=level===6 && DEPTH_ID.exec(id||"");
+  const n=m?Number(m[1]):level;
+  return n>=7&&n<=MAX_DEPTH?n:level;
+}
+function headingAttrs(attrs,depth,iframe) {
+  const m=DEPTH_ID.exec(attrs.id||"");
+  const original=m?(m[2].startsWith("generated-")?null:m[2]):attrs.id;
+  const id=depth>6?"zoutline-depth-"+depth+"--"+(original||m?.[2]||"generated-"+Zotero.Utilities.randomString(16)):original;
+  return Components.utils.cloneInto({...attrs,level:Math.min(depth,6),id:id||null},iframe);
+}
 
 function enabled(item, view) {
   const first = view.state.doc.firstChild;
@@ -78,6 +91,10 @@ function installVisualIndent(instance, view) {
     }
     .zotero-outline-comment-popup button { margin-inline-end:6px; margin-top:5px; }
     `;
+  css.textContent += Array.from({length:MAX_DEPTH-6},(_,i)=>{
+    const depth=i+7;
+    return `.${INDENT_CLASS} > h6[id^="zoutline-depth-${depth}--"] { --zotero-outline-gutter: ${(depth-1)*1.5}rem; margin-inline-start:min(var(--zotero-outline-gutter),65%) !important; }`;
+  }).join("\n");
   doc.head.appendChild(css);
   const refresh = () => view.dom.classList.toggle(INDENT_CLASS, enabled(instance._item,view));
   refresh();
@@ -104,28 +121,115 @@ function installContinuousGuides(instance, view, iframe) {
   svg.appendChild(ink);doc.body.appendChild(svg);doc.head.appendChild(sheet);
   dom.classList.add(id);
   let timer=null, disposed=false, lastSheet="";
-  const levelOf=e=>/^H[1-6]$/.test(e.tagName)?Number(e.tagName[1]):0;
+  const levelOf=e=>/^H[1-6]$/.test(e.tagName)?logicalDepth(Number(e.tagName[1]),e.id):0;
+  const folded=new WeakSet(), buttons=new Map();
+  const foldStyle=doc.createElement("style");
+  foldStyle.textContent=`
+    .${id}-toggle {position:fixed;z-index:99999;display:grid;place-items:center;
+      padding:0;border:0;border-radius:4px;background:transparent;color:CanvasText;
+      opacity:.62;cursor:pointer;font:13px/1 system-ui;user-select:none;}
+    .${id}-toggle:hover {opacity:1;background:rgba(128,128,128,.18);}
+    @media print {.${id}-toggle{display:none!important}}
+  `;
+  doc.head.appendChild(foldStyle);
+  const prune=(keep=new Set())=>{
+    for(const [el,b] of buttons)if(!keep.has(el)){b.remove();buttons.delete(el);}
+  };
+  const toggle=el=>{
+    if(!dom.isSameNode(el.parentElement))return;
+    try{
+      const rows=Array.from(dom.children), i=rows.indexOf(el), depth=levelOf(el);
+      if(i<0||!depth)return;
+      let end=i+1;
+      while(end<rows.length&&(!levelOf(rows[end])||levelOf(rows[end])>depth))end++;
+      if(folded.has(el)){
+        for(let j=i;j<end;j++)folded.delete(rows[j]);
+      }else{
+        const state=view.state, sel=state.selection;
+        const start=view.posAtDOM(el,0)+view.state.doc.resolve(view.posAtDOM(el,0)).parent.content.size;
+        const stop=end===rows.length?state.doc.content.size+1:view.posAtDOM(rows[end],0)-1;
+        if(sel.to>start&&sel.from<stop){
+          view.dispatch(state.tr.setSelection(sel.constructor.near(state.doc.resolve(start),-1)));
+        }
+        folded.add(el);
+      }
+      if(timer!==null)clearTimeout(timer);
+      draw();
+    }catch(err){Zotero.logError(err);}
+  };
+  const place=(el,r,rtl,gap)=>{
+    let b=buttons.get(el);
+    if(!b){
+      b=doc.createElement("button");b.type="button";b.tabIndex=-1;
+      b.className=id+"-toggle";
+      b.addEventListener("mousedown",ev=>ev.preventDefault(),true,true);
+      b.addEventListener("click",ev=>{ev.preventDefault();ev.stopPropagation();toggle(el);},true,true);
+      doc.body.appendChild(b);buttons.set(el,b);
+    }
+    const closed=folded.has(el),size=Math.max(14,Math.min(20,gap*2.2));
+    const style=win.getComputedStyle(el);
+    const line=parseFloat(style.lineHeight)||parseFloat(style.fontSize)*1.35;
+    b.style.width=b.style.height=size+"px";
+    b.style.left=Math.max(0,rtl?r.right:r.left-size-1)+"px";
+    b.style.top=(r.top+(parseFloat(style.paddingTop)||0)+(Math.min(line,r.height)-size)/2)+"px";
+    if(b.getAttribute("aria-expanded")===String(!closed))return;
+    b.textContent=closed?(rtl?"◀":"▶"):"▼";
+    b.title=closed?"展开全部下级":"收起全部下级";
+    b.setAttribute("aria-expanded",String(!closed));
+    b.setAttribute("aria-label",b.title+" "+el.textContent.slice(0,50));
+  };
   const draw=()=>{
     timer=null;
     if(disposed)return;
     try {
       if (!enabled(instance._item,view) || !dom.isConnected) {
-        dom.classList.remove("zotero-continuous-guides");ink.removeAttribute("d");
+        prune();dom.classList.remove("zotero-continuous-guides");ink.removeAttribute("d");
         if(lastSheet){sheet.textContent="";lastSheet="";}
         return;
       }
       const rows=Array.from(dom.children);
-      const bodyRules=Array.from({length:6},()=>[]);
+      const bodyRules=new Map(), branches=new Set(), keep=new Set(), hide=[];
+      let parent=null, hiddenUnder=0;
+      for(let i=0;i<rows.length;i++){
+        const row=rows[i], h=levelOf(row);
+        if(h){
+          if(parent&&h>levelOf(parent))branches.add(parent);
+          parent=row;
+        }else if(parent&&(row.textContent.trim()||row.querySelector("img,math-display,table,hr,video,svg")||row.matches("math-display,hr,table"))){
+          branches.add(parent);
+        }
+      }
+      // Reopen ancestors when Tab, a drop or a navigation command moves the caret inside.
+      if(buttons.size && view.state.selection.empty){
+        const head=view.state.selection.$head;
+        let row=head.depth?view.nodeDOM(head.before(1)):null;
+        let level=row&&levelOf(row)||MAX_DEPTH+1;
+        for(row=row?.previousElementSibling;row;row=row.previousElementSibling){
+          const h=levelOf(row);
+          if(h&&h<level){folded.delete(row);level=h;if(h===1)break;}
+        }
+      }
+      for(let i=0;i<rows.length;i++){
+        const row=rows[i],h=levelOf(row);
+        if(h&&h<=hiddenUnder)hiddenUnder=0;
+        if(hiddenUnder)hide.push(i+1);
+        else if(folded.has(row)){
+          if(branches.has(row))hiddenUnder=h;
+          else folded.delete(row);
+        }
+      }
       for(let i=0,level=0;i<rows.length;i++){
         const h=levelOf(rows[i]);
-        if(h){level=h;continue;}
-        if(level>1)bodyRules[level-1].push(i+1);
+        if(h)level=h;
+        if(level>1 && !h){
+          if(!bodyRules.has(level))bodyRules.set(level,[]);
+          bodyRules.get(level).push(i+1);
+        }
       }
       // Shift the blocks under their heading only in this editor. No saved
       // indentation, DOM decoration inside the note, or format changes.
-      const value=bodyRules.map((idx,i)=>idx.length?
-        idx.map(n=>`.${id} > :nth-child(${n}):not(:is(h1,h2,h3,h4,h5,h6))`).join(",")+
-        `{margin-inline-start:${i*1.5}rem !important;}`:"").join("\n");
+      let value=Array.from(bodyRules,([level,idx])=>idx.map(n=>`.${id} > :nth-child(${n}):not(:is(h1,h2,h3,h4,h5,h6))`).join(",") + `{--zotero-outline-gutter:${(level-1)*1.5}rem; margin-inline-start: min(var(--zotero-outline-gutter), 65%) !important;}`).join("\n");
+      if(hide.length)value+="\n@media screen {"+hide.map(n=>"."+id+" > :nth-child("+n+")").join(",")+"{display:none!important}}";
       if(value!==lastSheet){sheet.textContent=value;lastSheet=value;}
       const v=dom.getBoundingClientRect();
       let minY=Math.max(0,v.top), maxY=Math.min(win.innerHeight,v.bottom);
@@ -150,12 +254,15 @@ function installContinuousGuides(instance, view, iframe) {
         if(depth) while(stack.length&&stack.at(-1).depth>=depth)close(stack.pop());
         for(const a of stack)a.child=true;
         if(depth){
+          if(branches.has(el)&&r.top>=minY-2&&r.top<maxY){
+            place(el,r,rtl,gap);keep.add(el);
+          }
           const left=rtl?r.right:r.left;
           stack.push({depth,start:r.bottom+2,x:Math.floor(left+(rtl?gap:-gap))+.5,child:false});
         }
         prior=r;
       }
-      while(stack.length)close(stack.pop());
+      prune(keep);while(stack.length)close(stack.pop());
       ink.setAttribute("d",pieces.join(" "));
       dom.classList.add("zotero-continuous-guides");
     }catch(e){
@@ -169,12 +276,13 @@ function installContinuousGuides(instance, view, iframe) {
   let mo=null,ro=null;
   try{
     mo=new win.MutationObserver(Components.utils.exportFunction(schedule,iframe));
-    mo.observe(dom,Components.utils.cloneInto({childList:true,subtree:true,characterData:true},iframe));
+    mo.observe(dom,Components.utils.cloneInto({childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:["id"]},iframe));
   }catch(e){Zotero.logError(e);}
   try{
     ro=new win.ResizeObserver(Components.utils.exportFunction(schedule,iframe));
     ro.observe(dom);
   }catch(e){Zotero.logError(e);}
+  doc.addEventListener("selectionchange",schedule);
   dom.addEventListener("input",schedule);
   doc.addEventListener("load",schedule,true);
   win.addEventListener("resize",schedule);
@@ -182,11 +290,12 @@ function installContinuousGuides(instance, view, iframe) {
   return {schedule,release(){
     disposed=true;if(timer!==null)clearTimeout(timer);
     mo?.disconnect();ro?.disconnect();
+    doc.removeEventListener("selectionchange",schedule);
     dom.removeEventListener("input",schedule);
     doc.removeEventListener("load",schedule,true);
     win.removeEventListener("resize",schedule);
     win.removeEventListener("scroll",schedule,true);
-    svg.remove();sheet.remove();dom.classList.remove(id,"zotero-continuous-guides");
+    prune();foldStyle.remove();svg.remove();sheet.remove();dom.classList.remove(id,"zotero-continuous-guides");
   }};
 }
 
@@ -194,7 +303,7 @@ function outlineBlocks(doc) {
   const blocks = [];
   for (let j=0, at=0; j<doc.childCount; j++) {
     const node=doc.child(j);
-    blocks.push({node,at,level:node.type.name==="heading"?node.attrs.level:0});
+    blocks.push({node,at,level:node.type.name==="heading"?logicalDepth(node.attrs.level,node.attrs.id):0});
     at+=node.nodeSize;
   }
   return blocks;
@@ -206,8 +315,7 @@ function branchEnd(blocks,i,level) {
   return blocks.length;
 }
 
-function moveOutline(view,iframe,source,target,placement) {
-  const {state}=view, doc=state.doc, blocks=outlineBlocks(doc);
+function planOutlineMove(blocks,source,target,placement) {
   const a=blocks[source]?.level, b=blocks[target]?.level;
   if (!(a>=2 && b>=1) || source===target ||
       !["before","after","child"].includes(placement) ||
@@ -215,24 +323,51 @@ function moveOutline(view,iframe,source,target,placement) {
   const end=branchEnd(blocks,source,a);
   if(target>=source && target<end) return false;
   const level=placement==="child"?b+1:b, delta=level-a;
-  if(level>6 || blocks.slice(source,end).some(x=>x.level && x.level+delta>6)) return false;
+  if(level>MAX_DEPTH || blocks.slice(source,end).some(x=>x.level && x.level+delta>MAX_DEPTH)) return false;
   const destIndex=placement==="before"?target:branchEnd(blocks,target,b);
   if (destIndex>source && destIndex<end) return false;
+  return {end,delta,destIndex};
+}
+function moveOutline(view,iframe,source,target,placement,caretOffset=null) {
+  const {state}=view, doc=state.doc, blocks=outlineBlocks(doc);
+  const plan=planOutlineMove(blocks,source,target,placement);
+  if(!plan)return false;
+  const {end,delta,destIndex}=plan;
   if (delta===0 && (destIndex===source || destIndex===end)) return true;
   const pos=i=>blocks[i]?.at??doc.content.size;
   let branch=doc.content.cut(pos(source),pos(end));
   if(delta) for(let i=source;i<end;i++){
     const {node,level}=blocks[i];
     if(!level)continue;
-    const attrs=Components.utils.cloneInto({...node.attrs,level:level+delta},iframe);
+    const attrs=headingAttrs(node.attrs,level+delta,iframe);
     branch=branch.replaceChild(i-source,node.type.create(attrs,node.content,node.marks));
   }
   const tr=state.tr.delete(pos(source),pos(end));
   const dest=tr.mapping.map(pos(destIndex),1);
   tr.insert(dest,branch);
-  tr.setSelection(state.selection.constructor.near(tr.doc.resolve(dest+1),1));
+  tr.setSelection(caretOffset===null
+    ? state.selection.constructor.near(tr.doc.resolve(dest+1),1)
+    : state.selection.constructor.create(tr.doc,dest+1+caretOffset));
   view.dispatch(tr.scrollIntoView());
   return true;
+}
+
+// Swap whole sibling branches without changing their parent or heading depth.
+function moveSibling(view, iframe, direction) {
+  const {state}=view, sel=state.selection, p=sel.$from;
+  if(!sel.empty || p.depth!==1 || p.parent.type.name!=="heading") return false;
+  const blocks=outlineBlocks(state.doc), i=p.index(0), level=blocks[i]?.level;
+  if(!(level>=2 && level<=MAX_DEPTH)) return false;
+  let j;
+  if(direction<0) {
+    j=i-1;
+    while(j>=0 && (!blocks[j].level || blocks[j].level>level)) j--;
+  } else {
+    j=branchEnd(blocks,i,level);
+  }
+  // A shallower heading is the parent's boundary, not a sibling.
+  if(blocks[j]?.level!==level) return true;
+  return moveOutline(view,iframe,i,j,direction<0?"before":"after",p.parentOffset);
 }
 
 function paragraphToHeading(view, iframe, p, blocks) {
@@ -244,7 +379,7 @@ function paragraphToHeading(view, iframe, p, blocks) {
   let parent=index-1;
   while(parent>=0 && !blocks[parent].level) parent--;
   const parentLevel=parent>=0?blocks[parent].level:(index===0?0:1);
-  if(parentLevel>=6) return false;
+  if(parentLevel>=MAX_DEPTH) return false;
   const level=parentLevel+1;
   let dest=index+1;
   for(let j=index+1;j<blocks.length;j++){
@@ -253,7 +388,7 @@ function paragraphToHeading(view, iframe, p, blocks) {
     break;
   }
   const at=i=>blocks[i]?.at??doc.content.size;
-  const node=ht.create(Components.utils.cloneInto({...par.attrs,level},iframe),par.content,par.marks);
+  const node=ht.create(headingAttrs(par.attrs,level,iframe),par.content,par.marks);
   let tr=state.tr, from=at(index);
   if(dest===index+1) tr.replaceWith(from,at(index+1),node);
   else {
@@ -276,7 +411,7 @@ function applyOutlineKey(view, key, iframe) {
   if (p.parent.type.name!=="heading") return false;
   const i = p.index(0);
   const level = blocks[i]?.level;
-  if (!(level >= 2 && level <= 6)) return false; // document title is not a branch
+  if (!(level >= 2 && level <= MAX_DEPTH)) return false; // document title is not a branch
   const boundary = (start, depth) => {
     for (let j = start + 1; j < blocks.length; j++) {
       if (blocks[j].level && blocks[j].level <= depth) return j;
@@ -288,24 +423,28 @@ function applyOutlineKey(view, key, iframe) {
   const tr = state.tr;
   let caret;
   if (key === "Enter") {
-    // Insert AFTER the whole branch, not after its heading.
-    const h = state.schema.nodes.heading.create(Components.utils.cloneInto({ level }, iframe));
-    tr.insert(at(end), h);
-    caret = at(end) + 1;
+    // Split the heading's inline fragment at the caret, retaining marks and
+    // inline atoms. Keep existing descendants attached to the original node.
+    const suffix = p.parent.content.cut(p.parentOffset);
+    const h = state.schema.nodes.heading.create(headingAttrs({},level,iframe), suffix);
+    if (p.parentOffset < p.parent.content.size) tr.delete(p.pos,p.end());
+    const dest = tr.mapping.map(at(end),1);
+    tr.insert(dest,h);
+    caret = dest + 1;
   } else {
     const indent = key === "Tab";
     let relative = i - 1;
     while (relative >= 0 && (!blocks[relative].level || blocks[relative].level > (indent ? level : level - 1))) relative--;
     if (relative < 0 || blocks[relative].level !== (indent ? level : level - 1)) return true;
     if (!indent && level === 2) return true; // preserve H1
-    if (indent && blocks.slice(i, end).some(x => x.level === 6)) return true;
+    if (indent && blocks.slice(i, end).some(x => x.level >= MAX_DEPTH)) return true;
     // A +/- 1 offset applies to ALL headings in the branch. Other nodes are
     // kept as the same ProseMirror objects, preserving images, math and links.
     let branch = doc.content.cut(at(i), at(end));
     for (let j=i; j<end; j++) {
       const { node, level: n } = blocks[j];
       if (!n) continue;
-      const attrs = Components.utils.cloneInto({ ...node.attrs, level: n + (indent ? 1 : -1) }, iframe);
+      const attrs = headingAttrs(node.attrs,n+(indent?1:-1),iframe);
       branch = branch.replaceChild(j-i, node.type.create(attrs, node.content, node.marks));
     }
     if (indent) {
@@ -333,6 +472,9 @@ function installDrag(instance,view,iframe) {
   handle.tabIndex=-1;
   handle.style.cssText="position:fixed;display:none;z-index:100000;cursor:grab;width:20px;height:25px;padding:0;border:0;border-radius:3px;background:rgba(127,127,127,.18);color:inherit;font-size:17px;line-height:1";
   doc.body.appendChild(handle);
+  const indicator=doc.createElement("div");
+  indicator.style.cssText="position:fixed;display:none;pointer-events:none;z-index:100001;background:AccentColor;color:AccentColorText;height:3px;border-radius:3px";
+  doc.body.appendChild(indicator);
   let node=-1, drag=null;
   const heading=el=>{
     const h=el?.closest?.("h1,h2,h3,h4,h5,h6");
@@ -346,12 +488,12 @@ function installDrag(instance,view,iframe) {
     return null;
   };
   const hover=ev=>{
-    if(ev.target?.isSameNode?.(handle)||drag)return;
+    if(ev.target?.isSameNode?.(handle)||drag||ev.target?.className?.endsWith?.("-toggle"))return;
     const t=enabled(instance._item,view)?heading(ev.target):null;
     if(!t||t.h.tagName==="H1"){handle.style.display="none";node=-1;return;}
     const r=t.h.getBoundingClientRect();
     node=t.index;
-    handle.style.left=Math.max(0,r.left-21)+"px";
+    handle.style.left=Math.max(0,r.left-21-Math.max(14,Math.min(20,1.21*parseFloat(doc.defaultView.getComputedStyle(doc.documentElement).fontSize))))+"px";
     handle.style.top=(r.top+Math.max(0,(r.height-25)/2))+"px";
     handle.style.display="block";
   };
@@ -374,28 +516,65 @@ function installDrag(instance,view,iframe) {
     // keeps Zotero's normal behavior.
     startBranch(ev,t.index);
   };
-  const finish=()=>{drag=null;node=-1;handle.style.display="none";};
+  const finish=()=>{drag=null;node=-1;handle.style.display="none";indicator.style.display="none";};
+  const targetAt=ev=>{
+    const direct=heading(ev.target);
+    let t=direct, place;
+    if(direct){
+      const r=t.h.getBoundingClientRect(), ratio=(ev.clientY-r.top)/Math.max(1,r.height);
+      place=ratio<.25?"before":ratio>.75?"after":"child";
+      // The title is a root: it can only receive children.
+      if(t.h.tagName==="H1")place="child";
+    }else{
+      const outer=view.dom.getBoundingClientRect();
+      if(!view.dom.contains(ev.target) && (ev.clientX<outer.left-30||ev.clientX>outer.right+30||ev.clientY<outer.top-20||ev.clientY>outer.bottom+20))return null;
+      const rows=Array.from(view.dom.children).map(heading).filter(Boolean);
+      const next=rows.find(x=>x.h.getBoundingClientRect().top>ev.clientY);
+      if(next){t=next;place=t.h.tagName==="H1"?"child":"before";}
+      else if(rows.length){t=rows.at(-1);place=t.h.tagName==="H1"?"child":"after";}
+    }
+    if(!t)return null;
+    const blocks=outlineBlocks(view.state.doc);
+    const plan=planOutlineMove(blocks,drag.source,t.index,place);
+    if(!plan)return null;
+    return {...t,place,plan,blocks};
+  };
   const over=ev=>{
-    if (!drag) return;
+    if(!drag)return;
     ev.preventDefault();ev.stopImmediatePropagation();
-    ev.dataTransfer.dropEffect=heading(ev.target)?"move":"none";
+    const t=targetAt(ev);
+    ev.dataTransfer.dropEffect=t?"move":"none";
+    if(!t){indicator.style.display="none";return;}
+    const r=t.h.getBoundingClientRect();
+    const child=t.place==="child";
+    // Show the actual branch boundary, not just the heading's bottom.
+    let y=r.top;
+    if(t.place!=="before"){
+      const at=t.blocks[t.plan.destIndex]?.at;
+      const next=at===undefined?null:view.nodeDOM(at);
+      y=next?.getBoundingClientRect?.().top??view.dom.getBoundingClientRect().bottom;
+    }
+    indicator.style.left=(r.left+(child?18:0))+"px";
+    indicator.style.top=y+"px";
+    indicator.style.width=Math.max(28,r.width-(child?18:0))+"px";
+    indicator.style.display="block";
+    indicator.style.height="3px";
   };
   const drop=ev=>{
-    if (!drag) return;
+    if(!drag)return;
     ev.preventDefault();ev.stopImmediatePropagation();
-    const t=heading(ev.target), a=drag; finish();
-    if(!t||a.document!==view.state.doc||!enabled(instance._item,view))return;
-    const r=t.h.getBoundingClientRect(), place=ev.clientY<(r.top+r.bottom)/2?"before":"after";
-    try{moveOutline(view,iframe,a.source,t.index,place);}catch(e){Zotero.logError(e);}
+    const a=drag,t=targetAt(ev);finish();
+    if(!t||!a.document.eq(view.state.doc)||!enabled(instance._item,view))return;
+    try{if(moveOutline(view,iframe,a.source,t.index,t.place))queueOutlineSave(instance);}catch(e){Zotero.logError(e);}
   };
   const hide=()=>{if(!drag)handle.style.display="none";};
-  const listeners=[[view.dom,"mousemove",hover],[handle,"dragstart",start],
-    [view.dom,"dragstart",startSelectedHeading],[view.dom,"dragover",over],
-    [view.dom,"drop",drop],[doc,"dragend",finish],[win,"blur",hide],[win,"scroll",hide]];
+  const listeners=[[doc,"mousemove",hover],[handle,"dragstart",start],
+    [view.dom,"dragstart",startSelectedHeading],[doc,"dragover",over],
+    [doc,"drop",drop],[doc,"dragend",finish],[win,"blur",hide],[win,"scroll",hide]];
   for(const [target,name,fn] of listeners)target.addEventListener(name,fn,true,true);
   return ()=>{
     for(const [target,name,fn] of listeners)target.removeEventListener(name,fn,true);
-    handle.remove();
+    indicator.remove();handle.remove();
   };
 }
 
@@ -407,13 +586,27 @@ function hookBetterNotes() {
     const local=targets.get(editor);
     if(!local||!enabled(editor._item,local.view))return previous.call(this,editor,source,target,placement);
     const s=source?.model,t=target?.model;
-    if(!s||!t||s.level>6||t.level>6)return previous.call(this,editor,source,target,placement);
+    if(!s||!t||s.link||t.link||s.level>MAX_DEPTH||t.level>MAX_DEPTH)return previous.call(this,editor,source,target,placement);
     const blocks=outlineBlocks(local.view.state.doc);
-    const same=(row,m)=>row?.level===m.level&&row.node.textContent.trim()===String(m.name??"").trim();
-    // Native document block offsets, rather than saved HTML line offsets.
-    // If the rendered tree is stale, refuse instead of moving another branch.
-    if(!same(blocks[s.lineIndex],s)||!same(blocks[t.lineIndex],t))return;
-    try{return moveOutline(local.view,local.iframe,s.lineIndex,t.lineIndex,placement);}
+    const norm=x=>String(x??"").trim().replace(/\s+/g," ");
+    const same=(row,m)=>row?.level===m.level&&norm(row.node.textContent)===norm(m.name);
+    // Better Notes uses HTML line indices, which can differ from editor block
+    // positions (e.g. multiline annotations, tables and formula blocks).
+    const headings=blocks.map((row,index)=>({row,index})).filter(x=>x.row.level);
+    const root=source.getPath?.()[0];
+    const models=root?.all?.(x=>x.model.level>=1&&!x.model.link)||[];
+    const ordered=models.length===headings.length && models.every((x,i)=>same(headings[i].row,x.model));
+    const resolve=(model,treeNode)=>{
+      if(ordered){
+        const n=models.findIndex(x=>x===treeNode||x.model.id===model.id);
+        if(n>=0)return headings[n].index;
+      }
+      const matches=headings.filter(x=>same(x.row,model));
+      return matches.length===1?matches[0].index:-1;
+    };
+    const from=resolve(s,source),to=resolve(t,target);
+    if(from<0||to<0)return;
+    try{const result=moveOutline(local.view,local.iframe,from,to,placement);if(result)queueOutlineSave(editor);return result;}
     catch(e){Zotero.logError(e);}
   };
   try{api.moveHeading=fn;if(api.moveHeading===fn)bnHook={api,fn,previous};}
@@ -638,6 +831,13 @@ function browserKey(instance, view, event) {
       event.ctrlKey || event.altKey) return false;
   if (!view?.dom.isContentEditable || view.composing || !enabled(instance._item, view)) return false;
   if (event.metaKey) {
+    if(event.shiftKey && ["ArrowUp","ArrowDown"].includes(event.key)) {
+      try {
+        const handled=moveSibling(view,instance._iframeWindow,event.key==="ArrowUp"?-1:1);
+        if(handled) queueOutlineSave(instance);
+        return handled;
+      } catch(e) { Zotero.logError(e); return false; }
+    }
     if (!(event.shiftKey && event.key.toLowerCase()==="m")) return false;
     return targets.get(instance)?.comments?.openAtCursor() || false;
   }
