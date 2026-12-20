@@ -1,6 +1,6 @@
 # Zotero 大纲快捷键 | Zotero Outline Keys
 
-[下载插件 · Download XPI](https://github.com/HUANGWennan/zotero-outline-keys/releases/download/v1.8.0/zotero-outline-keys-1.8.0.xpi)
+[下载插件 · Download XPI](https://github.com/HUANGWennan/zotero-outline-keys/releases/latest)
 
 **1.8.0** 点击三角折叠或展开整支。⌘⇧↑ / ↓ 移动分支，行中回车把后半段拆到同级节点。跨层拖动会调整子树层级。超过六级的层级存放在 H6 的 id 中，其他编辑器可能只能显示六级。
 
