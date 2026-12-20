@@ -26,3 +26,18 @@ its parent. Use the hover grip or drag a fully selected heading to move its whol
 `BN_XPI=/path/to/better-notes.xpi node test-headless.cjs` runs the integration test on a disposable local Zotero profile, using the installed Zotero app and creating only synthetic notes. Nothing is synced.
 
 Build with `cd addon && zip -X ../zotero-outline-keys-1.8.0.xpi manifest.json bootstrap.js`. The macOS integration test requires Better Notes and Node.js. Disable any older private build first.
+
+
+## 节点评论 / Node comments
+
+- 将鼠标移到标题上，点击节点右侧的评论按钮；也可以把光标置于节点并按 `⌘⇧M`（macOS）。
+- 未解决的评论显示在笔记中；在浮窗右上角点击圆形对勾，可隐藏评论并取消节点高亮，但不删除内容。重新打开评论浮窗并再次点击对勾可恢复。删除单条跟评与删除整组评论是独立操作，均会确认。
+- 未输入内容时点别处即可关闭；未保存的草稿不会因点别处而丢失。评论作为结构化内容保存在 Zotero 笔记中，不是外部评论服务。旧版或不装插件的编辑器可能会显示原始评论块。
+
+- Hover over a heading and click the comment button, or use `Cmd+Shift+M` on macOS.
+- The top-right circled check hides a resolved comment and removes the node highlight without deleting its content. Open the comment popover and toggle it again to reopen the thread. Deleting a reply and deleting the entire thread are separate, confirmed actions.
+- Click away to dismiss an empty popover; unsaved drafts are kept. Comment data lives in the Zotero note rather than an external service. Editors without the add-on may display the underlying comment block.
+
+### 验证 / Verification
+
+`node --check addon/bootstrap.js` checks JavaScript syntax. On macOS, `node tests/comments/test-headless.cjs` creates a real saved test note in an isolated Zotero profile and verifies hide, reopen, reply, deletion, and persistence. Set `BN_XPI` to the path of a local Better Notes XPI to include it in the test. No personal Zotero library is opened.

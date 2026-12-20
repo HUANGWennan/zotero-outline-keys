@@ -1,6 +1,4 @@
 /* Zotero 10; this add-on does not change the note format or call a network service. */
-const TAG = "大纲编辑";
-const PREFIX = /^\s*(?:文献总结|Zotero 原生总结)/;
 const targets = new Map();
 let oldRegister, oldUnregister, register, unregister;
 let running = false;
@@ -20,10 +18,8 @@ function headingAttrs(attrs,depth,iframe) {
   return Components.utils.cloneInto({...attrs,level:Math.min(depth,6),id:id||null},iframe);
 }
 
-function enabled(item, view) {
-  const first = view.state.doc.firstChild;
-  return Boolean(item && !item.deleted && item.isNote() &&
-    (item.hasTag?.(TAG) || (first?.type.name === "heading" && PREFIX.test(first.textContent))));
+function enabled(item) {
+  return Boolean(item && !item.deleted && item.isNote?.());
 }
 
 const INDENT_CLASS = "zotero-outline-visual-indent";
@@ -60,8 +56,16 @@ function installVisualIndent(instance, view) {
     }
     ${any} ${anno} > p { color:color-mix(in srgb,currentColor 76%,transparent); margin-block:.18rem; }
     ${any} ${anno} a[href="${ANNOTATION_MARK}"] { color:inherit; text-decoration:none; pointer-events:none; }
-    ${any} ${comm} { display:none !important; }
-    ${any} ${node}:has(+ blockquote > p > a[href="${COMMENT_MARK}"], + blockquote + blockquote > p > a[href="${COMMENT_MARK}"]) {
+    ${any} ${comm} {
+      background:color-mix(in srgb,#ffca28 10%,transparent);
+      border-inline-start:2px solid #ba8c16; padding:.28rem .7rem;
+      margin-block:.25rem .65rem; font-size:.92em; font-style:normal;
+    }
+    ${any} ${comm}.outline-comment-resolved, ${any} ${comm} > p.outline-comment-history-hidden {display:none !important;}
+    ${any} ${comm} > p {margin-block:.18rem; white-space:pre-wrap;}
+    ${any} ${comm} > p:first-child:has(> a[href="${COMMENT_MARK}"]) {display:none !important;}
+    ${any} ${comm} a[href="${REPLY_MARK}"] {color:inherit; text-decoration:none; pointer-events:none; opacity:.72;}
+    ${any} ${node}.outline-comment-active-anchor {
       background-color:color-mix(in srgb,#ffca28 22%,transparent);
       box-shadow:inset 0 -1px color-mix(in srgb,#c98b00 70%,transparent);
       border-radius:2px;
@@ -85,11 +89,35 @@ function installVisualIndent(instance, view) {
       font:13px system-ui,sans-serif;
     }
     .zotero-outline-comment-popup .heading-preview { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; opacity:.68; margin-block:6px; }
+    .zotero-outline-comment-popup .outline-comment-thread { white-space:pre-wrap; overflow:auto; max-height:min(28vh,14rem); overflow-wrap:anywhere; margin-block:.35rem; }
+    .zotero-outline-comment-popup textarea[hidden], .zotero-outline-comment-popup button[hidden], .zotero-outline-comment-popup .outline-comment-thread[hidden] {display:none !important;}
     .zotero-outline-comment-popup textarea {
       box-sizing:border-box; width:100%; min-height:78px; resize:vertical; background:Field; color:FieldText;
       padding:6px; border:1px solid color-mix(in srgb,CanvasText 30%,Canvas); border-radius:4px; font:inherit;
     }
-    .zotero-outline-comment-popup button { margin-inline-end:6px; margin-top:5px; }
+    .zotero-outline-comment-popup .outline-comment-header,
+    .zotero-outline-comment-popup .outline-comment-actions { display:flex; align-items:center; gap:8px; }
+    .zotero-outline-comment-popup .outline-comment-header { justify-content:space-between; min-block-size:28px; }
+    .zotero-outline-comment-popup .outline-comment-actions { flex-wrap:nowrap; justify-content:flex-end; margin-block-start:7px; }
+    .zotero-outline-comment-popup button {
+      appearance:none; border:1px solid color-mix(in srgb,CanvasText 29%,Canvas);
+      background:color-mix(in srgb,CanvasText 7%,Canvas); color:CanvasText;
+      border-radius:5px; padding:4px 8px; font:inherit; line-height:1.25; cursor:pointer; white-space:nowrap;
+    }
+    .zotero-outline-comment-popup button:hover { background:color-mix(in srgb,CanvasText 14%,Canvas); }
+    .zotero-outline-comment-popup button:focus-visible {outline:2px solid AccentColor; outline-offset:2px;}
+    .zotero-outline-comment-popup .outline-comment-primary { background:AccentColor; color:AccentColorText; border-color:AccentColor; }
+    .zotero-outline-comment-popup .outline-comment-primary:hover { filter:brightness(.90); background:AccentColor; }
+    .zotero-outline-comment-popup .outline-comment-resolve {
+      display:grid; place-items:center; inline-size:28px; block-size:28px; padding:3px;
+      color:color-mix(in srgb,CanvasText 52%,Canvas); border-color:transparent; background:transparent;
+    }
+    .zotero-outline-comment-popup .outline-comment-resolve[aria-pressed="true"] {
+      color:light-dark(#167640,#69d393); background:color-mix(in srgb,currentColor 12%,transparent);
+    }
+    .zotero-outline-comment-popup .outline-comment-resolve svg { inline-size:19px; block-size:19px; pointer-events:none; }
+    .zotero-outline-comment-popup .outline-comment-thread button { margin-inline-start:7px; }
+
     `;
   css.textContent += Array.from({length:MAX_DEPTH-6},(_,i)=>{
     const depth=i+7;
@@ -115,17 +143,24 @@ function installContinuousGuides(instance, view, iframe) {
   const sheet=doc.createElement("style"), svg=doc.createElementNS(ns,"svg"), ink=doc.createElementNS(ns,"path");
   svg.classList.add("zotero-branch-guide-layer");
   svg.setAttribute("aria-hidden","true");
-  svg.style.cssText="position:fixed;inset:0;width:100%;height:100%;pointer-events:none;overflow:hidden;z-index:2;color:CanvasText";
+  // Keep the overlay outside ProseMirror but inside its scrolling content.
+  const host=dom.parentElement, layer=doc.createElement("div");
+  const anchor=win.getComputedStyle(host).position==="static";
+  if(anchor)host.classList.add(id+"-anchor");
+  layer.style.cssText="position:absolute;top:0;left:0;width:100%;height:0;pointer-events:none;overflow:clip;overflow-anchor:none;z-index:2";
+  host.appendChild(layer);
+  svg.style.cssText="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:hidden;color:CanvasText";
   ink.setAttribute("fill","none");ink.setAttribute("stroke","currentColor");
   ink.setAttribute("stroke-opacity",".20");ink.setAttribute("stroke-width","1");
-  svg.appendChild(ink);doc.body.appendChild(svg);doc.head.appendChild(sheet);
+  svg.appendChild(ink);layer.appendChild(svg);doc.head.appendChild(sheet);
   dom.classList.add(id);
   let timer=null, disposed=false, lastSheet="";
   const levelOf=e=>/^H[1-6]$/.test(e.tagName)?logicalDepth(Number(e.tagName[1]),e.id):0;
   const folded=new WeakSet(), buttons=new Map();
   const foldStyle=doc.createElement("style");
   foldStyle.textContent=`
-    .${id}-toggle {position:fixed;z-index:99999;display:grid;place-items:center;
+    .${id}-anchor {position:relative;}
+    .${id}-toggle {position:absolute;pointer-events:auto;z-index:99999;display:grid;place-items:center;
       padding:0;border:0;border-radius:4px;background:transparent;color:CanvasText;
       opacity:.62;cursor:pointer;font:13px/1 system-ui;user-select:none;}
     .${id}-toggle:hover {opacity:1;background:rgba(128,128,128,.18);}
@@ -164,7 +199,7 @@ function installContinuousGuides(instance, view, iframe) {
       b.className=id+"-toggle";
       b.addEventListener("mousedown",ev=>ev.preventDefault(),true,true);
       b.addEventListener("click",ev=>{ev.preventDefault();ev.stopPropagation();toggle(el);},true,true);
-      doc.body.appendChild(b);buttons.set(el,b);
+      layer.appendChild(b);buttons.set(el,b);
     }
     const closed=folded.has(el),size=Math.max(14,Math.min(20,gap*2.2));
     const style=win.getComputedStyle(el);
@@ -232,12 +267,9 @@ function installContinuousGuides(instance, view, iframe) {
       if(hide.length)value+="\n@media screen {"+hide.map(n=>"."+id+" > :nth-child("+n+")").join(",")+"{display:none!important}}";
       if(value!==lastSheet){sheet.textContent=value;lastSheet=value;}
       const v=dom.getBoundingClientRect();
-      let minY=Math.max(0,v.top), maxY=Math.min(win.innerHeight,v.bottom);
-      for(let e=dom.parentElement;e&&e!==doc.body;e=e.parentElement){
-        if(!/auto|scroll|clip|hidden/.test(win.getComputedStyle(e).overflowY))continue;
-        const r=e.getBoundingClientRect();
-        minY=Math.max(minY,r.top);maxY=Math.min(maxY,r.bottom);
-      }
+      const origin=layer.getBoundingClientRect();
+      const minY=0, maxY=Math.max(0,v.bottom-origin.top);
+      layer.style.height=maxY+"px";
       const rtl=win.getComputedStyle(dom).direction==="rtl";
       const gap=.55*parseFloat(win.getComputedStyle(doc.documentElement).fontSize);
       const stack=[], pieces=[];
@@ -245,16 +277,18 @@ function installContinuousGuides(instance, view, iframe) {
       const close=a=>{
         if(!prior || !a.child || a.depth===1)return; // H1 labels the whole note, not an outline branch.
         const top=Math.max(minY,a.start), bottom=Math.min(maxY,prior.bottom);
-        if(bottom<=top+1 || a.x<=0 || a.x>=win.innerWidth)return;
+        if(bottom<=top+1 || a.x<=0 || a.x>=origin.width)return;
         pieces.push(`M${a.x} ${top.toFixed(1)}V${bottom.toFixed(1)}`);
       };
       for(const el of rows){
-        const depth=levelOf(el), r=el.getBoundingClientRect();
+        const depth=levelOf(el), box=el.getBoundingClientRect();
+        const r={top:box.top-origin.top,bottom:box.bottom-origin.top,
+          left:box.left-origin.left,right:box.right-origin.left,height:box.height};
         if(r.height<=0)continue; // hidden comment, placeholder
         if(depth) while(stack.length&&stack.at(-1).depth>=depth)close(stack.pop());
         for(const a of stack)a.child=true;
         if(depth){
-          if(branches.has(el)&&r.top>=minY-2&&r.top<maxY){
+          if(branches.has(el)){
             place(el,r,rtl,gap);keep.add(el);
           }
           const left=rtl?r.right:r.left;
@@ -286,7 +320,7 @@ function installContinuousGuides(instance, view, iframe) {
   dom.addEventListener("input",schedule);
   doc.addEventListener("load",schedule,true);
   win.addEventListener("resize",schedule);
-  win.addEventListener("scroll",schedule,true);
+
   return {schedule,release(){
     disposed=true;if(timer!==null)clearTimeout(timer);
     mo?.disconnect();ro?.disconnect();
@@ -294,8 +328,8 @@ function installContinuousGuides(instance, view, iframe) {
     dom.removeEventListener("input",schedule);
     doc.removeEventListener("load",schedule,true);
     win.removeEventListener("resize",schedule);
-    win.removeEventListener("scroll",schedule,true);
-    prune();foldStyle.remove();svg.remove();sheet.remove();dom.classList.remove(id,"zotero-continuous-guides");
+    if(anchor)host.classList.remove(id+"-anchor");
+    prune();foldStyle.remove();layer.remove();sheet.remove();dom.classList.remove(id,"zotero-continuous-guides");
   }};
 }
 
@@ -615,6 +649,14 @@ function hookBetterNotes() {
 
 const ANNOTATION_MARK = "#zotero-outline-annotation";
 const COMMENT_MARK = "#zotero-outline-comment";
+const RESOLVED_MARK = "#zotero-outline-comment-resolved";
+const REPLY_MARK = "#zotero-outline-comment-reply";
+const HISTORY_STATE = /^【飞书历史评论 · (已解决|原文已删除)】$/;
+function manuallyResolved(node) {
+  let found=false;
+  node?.firstChild?.forEach(c=>{if(c.marks.some(m=>m.type.name==="link"&&m.attrs.href===RESOLVED_MARK))found=true;});
+  return found;
+}
 function outlineMarker(node, mark) {
   const child=node?.firstChild?.firstChild;
   return node?.type.name==="blockquote" && child?.marks.some(m=>m.type.name==="link" && m.attrs.href===mark);
@@ -683,9 +725,91 @@ function installNodeComments(instance,view,iframe) {
   path.setAttribute("stroke-width","1.8");path.setAttribute("stroke-linejoin","round");
   svg.appendChild(path);trigger.appendChild(svg);doc.body.appendChild(trigger);
   const close=()=>{panel?.remove(); panel=null; anchor=null;};
+  const dirty=()=>{
+    const field=panel?.querySelector("textarea");
+    return !!field && field.value!==field.defaultValue;
+  };
+  const embedder=iframe.browsingContext?.embedderElement || iframe.frameElement;
+  const outerDoc=embedder?.ownerDocument;
+  // The embedding document can see a retargeted pointer event for the
+  // editor browser. Only the editor document knows the actual hit target.
+  const pointerWithin=(ev,element)=>{
+    if(!element)return false;
+    if(ev.composedPath?.().includes(element) || element.contains(ev.target))return true;
+    if(!ev.isTrusted || element.hidden)return false;
+    const r=element.getBoundingClientRect();
+    return r.width>0 && r.height>0 && ev.clientX>=r.left && ev.clientX<r.right &&
+      ev.clientY>=r.top && ev.clientY<r.bottom;
+  };
+  const outsideEditor=ev=>{
+    if(!panel || dirty() || pointerWithin(ev,embedder))return;
+    close();
+  };
   const nodeAtElement = el => {
     if(!el?.isConnected || !view.dom.contains(el)) return null;
     try {return anchorAt(view.state.doc.resolve(view.posAtDOM(el,0)));} catch (_) {return null;}
+  };
+  const markerSelector=`blockquote:has(> p:first-child > a[href="${COMMENT_MARK}"])`;
+  const refreshComments=()=>{
+    // These are presentation-only attributes; keep the editor from reparsing
+    // them as changes to the user’s note.
+    const domObserver=view.domObserver;
+    domObserver?.flush();
+    domObserver?.stop();
+    try {
+    const anchors=new Set();
+    for(const block of view.dom.querySelectorAll(markerSelector)){
+      const children=Array.from(block.children);
+      const header=children.shift();
+      let historical=false, active=0;
+      for (const line of children){
+        const mode=HISTORY_STATE.exec(line.textContent.trim());
+        if(mode)historical=mode[1]==="已解决";
+        else if(line.querySelector(`a[href="${REPLY_MARK}"]`))historical=false;
+        line.classList.toggle("outline-comment-history-hidden",historical);
+        if(!historical&&line.textContent.trim())active++;
+      }
+      const resolved=!!header?.querySelector(`a[href="${RESOLVED_MARK}"]`)||(!active&&children.length>0);
+      block.classList.toggle("outline-comment-resolved",resolved);
+      if(!resolved){
+        let candidate=block.previousElementSibling;
+        if(candidate?.matches(`blockquote:has(> p > a[href="${ANNOTATION_MARK}"])`))candidate=candidate.previousElementSibling;
+        if(candidate?.matches(selector))anchors.add(candidate);
+      }
+    }
+    for(const old of view.dom.querySelectorAll(".outline-comment-active-anchor")){
+      if(!anchors.has(old))old.classList.remove("outline-comment-active-anchor");
+    }
+    for(const candidate of anchors)candidate.classList.add("outline-comment-active-anchor");
+    } finally {domObserver?.start();}
+  };
+  let raf=0;
+  const watcher=new win.MutationObserver(()=>{if(!raf)raf=win.requestAnimationFrame(()=>{raf=0;refreshComments();});});
+  watcher.observe(view.dom,Components.utils.cloneInto({childList:true,subtree:true,characterData:true},iframe));
+  refreshComments();
+  const changeResolved=(located,value)=>{
+    if(!located||!view.dom.isContentEditable||!enabled(instance._item,view))return false;
+    const {state}=view,{schema}=state,target=markerAfter(state.doc,located,COMMENT_MARK);
+    if(!target.node)return false;
+    const blocks=new iframe.wrappedJSObject.Array();
+    const span=new iframe.wrappedJSObject.Array();
+    span.push(markerText(schema,iframe,COMMENT_MARK));
+    if(value){
+      const link=schema.marks.link.create(Components.utils.cloneInto({href:RESOLVED_MARK},iframe));
+      const marks=new iframe.wrappedJSObject.Array(); marks.push(link);
+      span.push(schema.text("已解决",marks));
+    }
+    blocks.push(schema.nodes.paragraph.create(null,span));
+    for(let j=1;j<target.node.childCount;j++)blocks.push(target.node.child(j));
+    try{
+      const replacement=schema.nodes.blockquote.create(null,blocks);
+      const tr=state.tr;
+      const head=target.node.firstChild;
+      tr.replaceWith(target.end+1,target.end+1+head.nodeSize,replacement.firstChild);
+      view.dispatch(tr);
+      queueOutlineSave(instance); refreshComments();
+      return true;
+    }catch(e){Zotero.logError(e);return false;}
   };
   const hideTrigger=()=>{hovered=null;trigger.hidden=true;};
   const positionTrigger=()=>{
@@ -712,7 +836,7 @@ function installNodeComments(instance,view,iframe) {
   };
   const position = () => {
     positionTrigger();
-    if (!panel || !anchor?.isConnected) {if(panel)close();return;}
+    if (!panel || !anchor?.isConnected) {if(panel&&!dirty())close();return;}
     const r=anchor.getBoundingClientRect();
     const w=panel.offsetWidth,h=panel.offsetHeight;
     const left=r.right+w+12<=win.innerWidth ? r.right+10 :
@@ -736,54 +860,133 @@ function installNodeComments(instance,view,iframe) {
       if(current.value!==current.defaultValue){current.focus();return true;}
     }
     close();anchor=el;
+    const wasResolved=manuallyResolved(present);
     panel=doc.createElement("div");
     panel.className="zotero-outline-comment-popup";
     panel.setAttribute("role","dialog");
     panel.setAttribute("aria-label","节点评论");
-    const header=doc.createElement("strong");
-    header.textContent="节点评论";
+    const header=doc.createElement("div");
+    header.className="outline-comment-header";
+    const title=doc.createElement("strong");
+    title.textContent="节点评论";
     const small=doc.createElement("div");
     small.className="heading-preview";
     small.textContent=a.node.textContent;
     const input=doc.createElement("textarea");
-    input.setAttribute("aria-label","评论内容"); input.placeholder="写评论…";
-    const current=[];
-    if(present)for(let j=1;j<present.childCount;j++)current.push(present.child(j).textContent);
-    input.defaultValue=current.join("\n");input.value=input.defaultValue;
+    input.setAttribute("aria-label",present?"跟评内容":"评论内容");
+    input.placeholder=present?"写跟评…":"写评论…";
+    input.hidden=wasResolved;
+    const remove=(first,last,whole)=>{
+      if(input.value!==input.defaultValue){input.setCustomValidity("请先保存或撤销草稿。");input.reportValidity();return;}
+      const located=nodeAtElement(anchor), {state}=view;
+      if(!located||!view.dom.isContentEditable||!enabled(instance._item,view))return;
+      const target=markerAfter(state.doc,located,COMMENT_MARK);
+      if(!target.node||!present?.eq(target.node)){close();return;}
+      if(!win.confirm(whole?"删除此评论以及全部跟评？":"删除这条跟评？")||state!==view.state)return;
+      let start=target.end, end=start+target.node.nodeSize;
+      if(!whole){
+        start++;end=start;
+        for(let j=0;j<last;j++){const sz=target.node.child(j).nodeSize; if(j<first)start+=sz;end+=sz;}
+      }
+      view.dispatch(state.tr.delete(start,end));queueOutlineSave(instance);refreshComments();
+      const previous=anchor;
+      close();
+      if(!whole)open(previous,false);
+    };
+    const thread=doc.createElement("div");
+    thread.className="outline-comment-thread";
+    thread.hidden=!present || wasResolved;
+    const groups=[];
+    if(present){
+      let group={start:1,lines:[],reply:false};
+      for(let j=1;j<present.childCount;j++){
+        const row=present.child(j), line=row.textContent;
+        const reply=row.firstChild?.marks.some(m=>m.type.name==="link"&&m.attrs.href===REPLY_MARK);
+        if(reply||HISTORY_STATE.test(line)){
+          if(group.lines.length)groups.push({...group,end:j});
+          group={start:j,lines:[],reply};
+        }
+        group.lines.push(line);
+      }
+      if(group.lines.length)groups.push({...group,end:present.childCount});
+    }
+    for(const group of groups){
+      const section=doc.createElement("div");
+      section.textContent=group.lines.join("\n");
+      if(group.reply){
+        const del=doc.createElement("button");del.type="button";del.textContent="删除跟评";
+        del.addEventListener("click",()=>remove(group.start,group.end,false));section.appendChild(del);
+      }
+      thread.appendChild(section);
+    }
     const bar=doc.createElement("div");
-    const save=doc.createElement("button"), cancel=doc.createElement("button");
-    save.type=cancel.type="button";save.textContent="保存";cancel.textContent="关闭";
-    bar.append(save,cancel);panel.append(header,small,input,bar);doc.body.appendChild(panel);position();
+    bar.className="outline-comment-actions";
+    const save=doc.createElement("button"), resolve=doc.createElement("button");
+    resolve.type="button";resolve.hidden=!present;resolve.className="outline-comment-resolve";
+    resolve.setAttribute("aria-pressed",String(wasResolved));
+    resolve.title=wasResolved?"已解决，点击重新打开":"标记为已解决";
+    resolve.setAttribute("aria-label",wasResolved?"重新打开":"已解决");
+    const check=doc.createElementNS(svg.namespaceURI,"svg");
+    check.setAttribute("viewBox","0 0 24 24");check.setAttribute("aria-hidden","true");
+    const shape=doc.createElementNS(svg.namespaceURI,"path");
+    shape.setAttribute("d","M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z M8 12l2.6 2.7L16 9");
+    shape.setAttribute("fill","none");shape.setAttribute("stroke","currentColor");
+    shape.setAttribute("stroke-width","1.8");shape.setAttribute("stroke-linecap","round");
+    shape.setAttribute("stroke-linejoin","round");check.appendChild(shape);resolve.appendChild(check);
+    resolve.addEventListener("click",()=>{
+      if(input.value!==input.defaultValue){input.setCustomValidity("请先保存或撤销草稿。");input.reportValidity();return;}
+      const node=anchor;
+      const located=nodeAtElement(node);
+      const current=located && markerAfter(view.state.doc,located,COMMENT_MARK).node;
+      if(!current || !present?.eq(current))return;
+      if(changeResolved(located,!wasResolved)){
+        close();
+        if(open(node,false))panel.querySelector(".outline-comment-resolve")?.focus();
+      }
+    });
+    save.type="button";save.className="outline-comment-primary";
+    save.textContent=present?"发表跟评":"保存";save.hidden=wasResolved;
+    const del=doc.createElement("button");
+    del.type="button";del.hidden=!present;del.textContent="删除评论";
+    del.addEventListener("click",()=>remove(0,0,true));
+    header.append(title,resolve);bar.append(save,del);
+    panel.append(header,small,thread,input,bar);doc.body.appendChild(panel);position();
     const store=()=>{
       const located=nodeAtElement(anchor), entry=input.value.trim();
-      if(!located||!enabled(instance._item,view)) {close();return;}
+      if(!located||!enabled(instance._item,view)) {input.setCustomValidity("暂时无法定位评论，请保留草稿。");input.reportValidity();return;}
       // Never silently delete a previously saved comment.
-      if(!entry){input.setCustomValidity("请输入评论内容。");input.reportValidity();return;}
+      if(wasResolved)return;
+      if(!entry){input.setCustomValidity(present?"请输入跟评内容。":"请输入评论内容。");input.reportValidity();return;}
       const {state}=view, {schema}=state, target=markerAfter(state.doc,located,COMMENT_MARK);
       if (Boolean(present)!==Boolean(target.node) || (present && !present.eq(target.node))) {
         input.setCustomValidity("这条评论已在别处更新，请保留你的草稿并重新打开。");input.reportValidity();return;
       }
       const blocks=new iframe.wrappedJSObject.Array();
-      blocks.push(schema.nodes.paragraph.create(null,markerText(schema,iframe,COMMENT_MARK)));
+      if(present){
+        const stamp=new Date().toISOString();
+        const marks=new iframe.wrappedJSObject.Array();
+        marks.push(schema.marks.link.create(Components.utils.cloneInto({href:REPLY_MARK},iframe)));
+        blocks.push(schema.nodes.paragraph.create(null,schema.text("【跟评 · "+stamp+"】",marks)));
+      }else blocks.push(schema.nodes.paragraph.create(null,markerText(schema,iframe,COMMENT_MARK)));
       for(const line of entry.split(/\r?\n/))blocks.push(schema.nodes.paragraph.create(null,line?schema.text(line):null));
-      const note=schema.nodes.blockquote.create(null,blocks);
       const tr=state.tr;
       try {
-        if(target.node)tr.replaceWith(target.end,target.end+target.node.nodeSize,note);
-        else tr.insert(target.end,note);
+        if(target.node)tr.insert(target.end+target.node.nodeSize-1,blocks);
+        else tr.insert(target.end,schema.nodes.blockquote.create(null,blocks));
         view.dispatch(tr);queueOutlineSave(instance);
         close();
       } catch(e){Zotero.logError(e);input.setCustomValidity("保存失败，评论仍保留在输入框。");input.reportValidity();}
     };
     input.addEventListener("input",()=>input.setCustomValidity(""));
-    save.addEventListener("click",store);cancel.addEventListener("click",close);
+    save.addEventListener("click",store);
+    panel.addEventListener("mousedown",ev=>{if(ev.target.closest?.("button"))ev.preventDefault();});
     panel.addEventListener("keydown",ev=>{
       const send=ev.key==="Enter" && (ev.metaKey||ev.ctrlKey);
       if(ev.isComposing || (ev.key!=="Escape"&&!send))return;
       ev.preventDefault();ev.stopPropagation();
-      if(send)store();else close();
+      if(send)store();else if(!dirty())close();
     });
-    if(edit)input.focus();
+    if(edit&&!wasResolved)input.focus();
     return true;
   };
   const openAtCursor=()=>{
@@ -791,16 +994,9 @@ function installNodeComments(instance,view,iframe) {
     if(!a||!view.state.selection.empty)return false;
     return open(view.nodeDOM(a.at),true);
   };
-  const click=ev=>{
-    if(!enabled(instance._item,view)||!view.state.selection.empty||ev.target.closest?.("a,button"))return;
-    const el=ev.target.closest?.("h1,h2,h3,h4,h5,h6,li > p:first-child");
-    if(el)open(el,false);
+  const outside=ev=>{
+    if(panel&&!pointerWithin(ev,panel)&&!pointerWithin(ev,trigger)&&!dirty())close();
   };
-  const outside=ev=>{if(panel&&!panel.contains(ev.target)&&!anchor?.contains(ev.target)){
-    // A typed draft is not dismissed by clicking elsewhere in the editor.
-    const input=panel.querySelector("textarea");
-    if(input.value===input.defaultValue)close();
-  }};
   trigger.addEventListener("mousedown",ev=>ev.preventDefault());
   trigger.addEventListener("click",ev=>{
     ev.preventDefault();ev.stopPropagation();
@@ -808,19 +1004,23 @@ function installNodeComments(instance,view,iframe) {
     hideTrigger();
     if(target)open(target,true);
   });
-  view.dom.addEventListener("click",click);
   doc.addEventListener("pointermove",move,true);
   doc.documentElement.addEventListener("pointerleave",hideTrigger);
   doc.addEventListener("pointerdown",outside,true);
+  outerDoc?.addEventListener("pointerdown",outsideEditor,true);
   win.addEventListener("resize",position);
   win.addEventListener("scroll",position,true);
   return {openAtCursor,release(){
     close();
-    view.dom.removeEventListener("click",click);
+    watcher.disconnect();if(raf)win.cancelAnimationFrame(raf);
+    view.domObserver?.stop();
+    try{for(const el of view.dom.querySelectorAll(".outline-comment-active-anchor"))el.classList.remove("outline-comment-active-anchor");}
+    finally{view.domObserver?.start();}
     doc.removeEventListener("pointermove",move,true);
     doc.documentElement.removeEventListener("pointerleave",hideTrigger);
     trigger.remove();
     doc.removeEventListener("pointerdown",outside,true);
+    outerDoc?.removeEventListener("pointerdown",outsideEditor,true);
     win.removeEventListener("resize",position);
     win.removeEventListener("scroll",position,true);
   }};
@@ -878,6 +1078,7 @@ async function bind(instance) {
   const target={view,fn:view.props.handleKeyDown,previous,iframe};
   targets.set(instance,target);
   target.indent=installVisualIndent(instance,view);
+  target.releaseImage=installImageResize(instance,view,iframe);
   try{target.guide=installContinuousGuides(instance,view,iframe);}catch(e){Zotero.logError(e);}
   target.comments=installNodeComments(instance,view,iframe);
   target.releaseDrag=installDrag(instance,view,iframe);
@@ -888,6 +1089,7 @@ function unbind(instance) {
   const t = targets.get(instance);
   targets.delete(instance);
   if (!t) return;
+  try{t.releaseImage?.();}catch(_){}
   try {t.comments?.release();} catch (_) {}
   try {t.guide?.release();} catch (_) {}
   try {t.indent?.release();} catch (_) {}
@@ -900,10 +1102,55 @@ function unbind(instance) {
     }
   } catch (_) {}
 }
+
+/* Image loads and external updates use Zotero's system transactions. Two open
+ * editors can otherwise bounce missing/natural width and height back and forth.
+ * Ignore only automatic size-only saves; real edits and intentional resizing
+ * retain the native save path, undo history and notifier behavior. */
+let priorImageSave, guardedImageSave;
+const explicitImageResize = new WeakMap();
+function withoutEmbeddedImageDimensions(html) {
+  if (typeof html !== "string") return html;
+  return html.replace(/<img\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, tag => {
+    const attr = /\s+([^\s=/>]+)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/g;
+    const attrs = Array.from(tag.matchAll(attr));
+    if (!attrs.some(a => a[1].toLowerCase() === "data-attachment-key")) return tag;
+    return tag.replace(attr, (whole,name) => /^(width|height)$/i.test(name) ? "" : whole);
+  });
+}
+function isAutomaticImageSizeOnly(before, after, system, explicit) {
+  if (system !== true || explicit || typeof before !== "string" || typeof after !== "string") return false;
+  if (before === after) return true;
+  if (!before.includes("data-attachment-key") || !after.includes("data-attachment-key")) return false;
+  return withoutEmbeddedImageDimensions(before.trim()) === withoutEmbeddedImageDimensions(after.trim());
+}
+function installImageSaveGuard() {
+  const proto = Zotero.EditorInstance?.prototype;
+  if (!proto || typeof proto._save !== "function" || guardedImageSave) return;
+  priorImageSave = proto._save;
+  guardedImageSave = async function(noteData, system, ...rest) {
+    const intentional = explicitImageResize.get(this);
+    try {
+      if (this._item?.isNote?.() && isAutomaticImageSizeOnly(
+          this._item.getNote(), noteData?.html, system, intentional)) return;
+    } catch (e) { Zotero.logError(e); }
+    const result = await priorImageSave.call(this, noteData, system, ...rest);
+    if (intentional && explicitImageResize.get(this) === intentional) explicitImageResize.delete(this);
+    return result;
+  };
+  proto._save = guardedImageSave;
+}
+function releaseImageSaveGuard() {
+  const proto = Zotero.EditorInstance?.prototype;
+  if (proto?._save === guardedImageSave && priorImageSave) proto._save = priorImageSave;
+  guardedImageSave = undefined;
+}
+
 async function startup() {
   running = true;
   await Zotero.uiReadyPromise;
   if (!running) return;
+  installImageSaveGuard();
   const notes = Zotero.Notes;
   oldRegister = notes.registerEditorInstance;
   oldUnregister = notes.unregisterEditorInstance;
@@ -925,6 +1172,7 @@ async function startup() {
 }
 function shutdown() {
   running = false;
+  releaseImageSaveGuard();
   const notes = Zotero.Notes;
   if (notes?.registerEditorInstance === register && oldRegister) notes.registerEditorInstance = oldRegister;
   if (notes?.unregisterEditorInstance === unregister && oldUnregister) notes.unregisterEditorInstance = oldUnregister;
@@ -934,3 +1182,75 @@ function shutdown() {
 }
 function install() {}
 function uninstall() {}
+function installImageResize(instance,view,iframe){
+  const dom=view.dom, doc=dom.ownerDocument, win=doc.defaultView;
+  const box=doc.createElement("div"), grip=doc.createElement("div"), label=doc.createElement("span");
+  box.style.cssText="display:none;position:fixed;pointer-events:none;outline:1px solid #4285ec;z-index:100001";
+  grip.className="wn-image-resize";
+  grip.title="拖动调整图片大小（按 Esc 取消）";
+  grip.style.cssText="position:absolute;bottom:-3px;right:-3px;width:14px;height:14px;border:2px solid white;border-radius:4px;background:#2674de;pointer-events:auto;cursor:nwse-resize;box-shadow:0 1px 4px #0004;user-select:none";
+  label.style.cssText="position:absolute;bottom:6px;right:18px;padding:3px 6px;background:#143158dd;color:white;border-radius:4px;font:12px system-ui;white-space:nowrap;display:none";
+  box.append(grip,label);doc.body.appendChild(box);
+  let img=null, drag=null;
+  function hide(){
+    drag=img=null;box.style.display=label.style.display="none";box.style.background="";
+  }
+  function locate(el){
+    if(!dom.contains(el)||!dom.isContentEditable||!view.editable)return;
+    let p=view.posAtDOM(el,0,-1);
+    for(const pos of [p,p-1]){
+      if(pos<0||pos>=view.state.doc.content.size)continue;
+      const node=view.state.doc.nodeAt(pos);
+      if(node?.type.name==="image"&&view.nodeDOM(pos)?.contains(el))return {pos,node};
+    }
+  }
+  function hover(ev){
+    if(drag||grip.contains(ev.target))return;
+    const el=ev.target.closest?.("img");
+    if(ev.buttons||!el||!locate(el))return hide();
+    const r=el.getBoundingClientRect();
+    if(!r.width||!r.height)return hide();
+    img=el;
+    Object.assign(box.style,{display:"block",left:r.left+"px",top:r.top+"px",width:r.width+"px",height:r.height+"px"});
+  }
+  function down(ev){
+    if(!img||ev.button!==0)return;
+    const found=locate(img);
+    if(!found)return hide();
+    ev.preventDefault();ev.stopPropagation();
+    const r=img.getBoundingClientRect();
+    drag={...found,x:ev.clientX,y:ev.clientY,width:r.width,ratio:img.naturalWidth?img.naturalHeight/img.naturalWidth:r.height/r.width,
+      max:Math.max(r.width,dom.getBoundingClientRect().right-r.left-2)};
+    box.style.background="rgba(66,133,236,.16)";
+  }
+  function move(ev){
+    if(!drag)return;
+    ev.preventDefault();ev.stopPropagation();
+    const d=drag,dx=ev.clientX-d.x,dy=ev.clientY-d.y;
+    if(!d.w&&Math.hypot(dx,dy)<3)return;
+    d.w=Math.round(Math.min(d.max,Math.max(24,d.width+(Math.abs(dx)>=Math.abs(dy)?dx:dy/d.ratio))));
+    d.h=Math.max(1,Math.round(d.w*d.ratio));
+    box.style.width=d.w+"px";box.style.height=d.h+"px";
+    label.textContent=d.w+" × "+d.h;label.style.display="block";
+  }
+  function up(ev){
+    if(!drag)return;
+    move(ev);
+    const d=drag, found=locate(img);
+    hide();
+    if(!d.w||found?.pos!==d.pos||!found.node.eq(d.node))return;
+    const attrs=Components.utils.cloneInto({...d.node.attrs,width:d.w,height:d.h},iframe);
+    explicitImageResize.set(instance, {});
+    view.dispatch(view.state.tr.setNodeMarkup(d.pos,null,attrs,d.node.marks));
+    queueOutlineSave(instance);
+  }
+  function key(ev){
+    if(drag&&ev.key==="Escape"){ev.preventDefault();ev.stopPropagation();hide();}
+    else if(!drag)hide();
+  }
+  const hooks=[[doc,"mouseover",hover],[grip,"mousedown",down],[win,"mousemove",move],[win,"mouseup",up],
+    [win,"keydown",key],[win,"scroll",hide],[win,"resize",hide],[win,"blur",ev=>{if(ev.target===win)hide();}],
+    [doc,"mousedown",ev=>{if(!grip.contains(ev.target))hide();}],[doc,"mouseout",ev=>{if(!drag&&!ev.relatedTarget)hide();}]];
+  for(const [obj,event,fn] of hooks)obj.addEventListener(event,fn,true,true);
+  return ()=>{for(const [obj,event,fn] of hooks)obj.removeEventListener(event,fn,true);box.remove();};
+}

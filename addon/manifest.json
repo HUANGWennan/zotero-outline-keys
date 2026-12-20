@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Zotero Outline Keys",
-  "version": "1.8.0",
+  "version": "1.9.9",
   "applications": {
     "zotero": {
       "id": "zotero-outline-keys@huangwennan.github.io",
