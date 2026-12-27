@@ -5,6 +5,7 @@ const f = fs.mkdtempSync(path.join(os.tmpdir(),'zotero-outline-test-'));
 for (const dir of ['profile-e','data','addon']) fs.mkdirSync(path.join(f,dir));
 fs.copyFileSync(path.join(__dirname,'..','..','fixture.png'),path.join(f,'profile-e','fixture.png'));
 fs.copyFileSync(path.join(__dirname,'..','..','addon','manifest.json'),path.join(f,'addon','manifest.json'));
+for(const file of ['settings.js','heading-math.js']) fs.copyFileSync(path.join(__dirname,'..','..','addon',file),path.join(f,'addon',file));
 fs.writeFileSync(path.join(f,'addon','bootstrap.js'),fs.readFileSync(path.join(__dirname,'..','..','addon','bootstrap.js'),'utf8')+'\n'+fs.readFileSync(path.join(__dirname,'fixture.js'),'utf8'));
 fs.writeFileSync(path.join(f,'profile-e','user.js'),[
  ['extensions.zotero.dataDir',path.join(f,'data')],['extensions.zotero.useDataDir',true],

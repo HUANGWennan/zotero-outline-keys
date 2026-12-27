@@ -41,7 +41,7 @@ function installVisualIndent(instance, view) {
     ${headingSel}::before { content: "" !important; opacity: 0 !important; }
     ${childSel} { position: relative; }
     /* Purely visual gutter, extending through the surrounding half-line space. */
-    ${any}:not(.zotero-continuous-guides) > :is(h2,h3,h4,h5,h6)::after {
+    ${any}:not(.zotero-continuous-guides):not(.zotero-notes-no-guides) > :is(h2,h3,h4,h5,h6)::after {
       content: ""; position: absolute; pointer-events: none;
       inset-block: -.5rem; inset-inline-start: calc(1.5rem - var(--zotero-outline-gutter));
       inline-size: calc(var(--zotero-outline-gutter) - 1.5rem);
@@ -618,7 +618,7 @@ function hookBetterNotes() {
   const previous=api.moveHeading;
   const fn=function(editor,source,target,placement){
     const local=targets.get(editor);
-    if(!local||!enabled(editor._item,local.view))return previous.call(this,editor,source,target,placement);
+    if(!local||!local.outline||!enabled(editor._item,local.view))return previous.call(this,editor,source,target,placement);
     const s=source?.model,t=target?.model;
     if(!s||!t||s.link||t.link||s.level>MAX_DEPTH||t.level>MAX_DEPTH)return previous.call(this,editor,source,target,placement);
     const blocks=outlineBlocks(local.view.state.doc);
@@ -709,7 +709,7 @@ function gotoNodeAnnotation(view,key,iframe) {
   view.dispatch(tr.scrollIntoView());
   return true;
 }
-function installNodeComments(instance,view,iframe) {
+function installNodeComments(instance,view,iframe,interactive=true) {
   const doc=view.dom.ownerDocument, win=doc.defaultView;
   let panel=null, anchor=null, hovered=null;
   const selector="h1,h2,h3,h4,h5,h6,li > p:first-child";
@@ -787,6 +787,15 @@ function installNodeComments(instance,view,iframe) {
   const watcher=new win.MutationObserver(()=>{if(!raf)raf=win.requestAnimationFrame(()=>{raf=0;refreshComments();});});
   watcher.observe(view.dom,Components.utils.cloneInto({childList:true,subtree:true,characterData:true},iframe));
   refreshComments();
+  if(!interactive){
+    trigger.remove();
+    return {release(){
+      watcher.disconnect();if(raf)win.cancelAnimationFrame(raf);
+      view.domObserver?.stop();
+      try{for(const el of view.dom.querySelectorAll(".outline-comment-active-anchor"))el.classList.remove("outline-comment-active-anchor");}
+      finally{view.domObserver?.start();}
+    }};
+  }
   const changeResolved=(located,value)=>{
     if(!located||!view.dom.isContentEditable||!enabled(instance._item,view))return false;
     const {state}=view,{schema}=state,target=markerAfter(state.doc,located,COMMENT_MARK);
@@ -1030,8 +1039,9 @@ function browserKey(instance, view, event) {
   if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
       event.ctrlKey || event.altKey) return false;
   if (!view?.dom.isContentEditable || view.composing || !enabled(instance._item, view)) return false;
+  const target=targets.get(instance);
   if (event.metaKey) {
-    if(event.shiftKey && ["ArrowUp","ArrowDown"].includes(event.key)) {
+    if(target?.outline && event.shiftKey && ["ArrowUp","ArrowDown"].includes(event.key)) {
       try {
         const handled=moveSibling(view,instance._iframeWindow,event.key==="ArrowUp"?-1:1);
         if(handled) queueOutlineSave(instance);
@@ -1039,15 +1049,15 @@ function browserKey(instance, view, event) {
       } catch(e) { Zotero.logError(e); return false; }
     }
     if (!(event.shiftKey && event.key.toLowerCase()==="m")) return false;
-    return targets.get(instance)?.comments?.openAtCursor() || false;
+    return target?.comments?.openAtCursor?.() || false;
   }
   if (!["Tab","Enter","Escape"].includes(event.key)) return false;
   targets.get(instance)?.indent?.refresh();
   const key = event.shiftKey && event.key!=="Escape" ? "Shift+"+event.key : event.key;
   try {
     const handled=key==="Shift+Enter" || key==="Escape"
-      ? gotoNodeAnnotation(view,key,instance._iframeWindow)
-      : applyOutlineKey(view,key,instance._iframeWindow);
+      ? target?.annotations && gotoNodeAnnotation(view,key,instance._iframeWindow)
+      : target?.outline && applyOutlineKey(view,key,instance._iframeWindow);
     if (handled) queueOutlineSave(instance);
     return handled;
   }
@@ -1064,24 +1074,73 @@ function queueOutlineSave(instance) {
     }
   },160));
 }
+// Match the existing local Text Assistant bridge protocol, but take the
+// selection directly from the note editor, independent of the AI sidebar.
+let noteSelectionWrites=Promise.resolve();
+function installTextAssistantSelection(view,iframe,fixtureDirectory) {
+  if (!Zotero.isMac) return ()=>{};
+  const root=view.dom, doc=root.ownerDocument, win=doc.defaultView;
+  const home=PathUtils.homeDir || Services.dirsvc.get("Home",Components.interfaces.nsIFile).path;
+  const dir=fixtureDirectory || PathUtils.join(home,"Library","Application Support","LocalTextHelper","ZoteroSelection");
+  const path=PathUtils.join(dir,"selection.json");
+  let nonce="", last="", pending=0, expire=0;
+  const enqueue=fn=>{ noteSelectionWrites=noteSelectionWrites.then(fn).catch(e=>Zotero.debug("Local text selection: "+e.name)); };
+  const clear=()=>{
+    win.clearTimeout(expire); expire=0;
+    const owned=nonce; nonce=""; last="";
+    if (!owned) return;
+    enqueue(async()=>{
+      if(!await IOUtils.exists(path))return;
+      const current=JSON.parse(await IOUtils.readUTF8(path));
+      if(current.nonce===owned)await IOUtils.remove(path,{ignoreAbsent:true});
+    });
+  };
+  const sync=()=>{
+    const selected=doc.getSelection();
+    if(!selected || selected.isCollapsed || !root.contains(selected.anchorNode) || !root.contains(selected.focusNode)){
+      clear();return;
+    }
+    const text=String(selected).trim();
+    if(!text || text.length>24000){clear();return;}
+    if(text===last&&nonce)return;
+    nonce=win.crypto.randomUUID();last=text;
+    const record={pid:Services.appinfo.processID,nonce,text,timestamp:Date.now()/1000};
+    win.clearTimeout(expire);expire=win.setTimeout(clear,60000);
+    enqueue(async()=>{
+      if(nonce!==record.nonce || !await IOUtils.exists(dir) || nonce!==record.nonce)return;
+      await IOUtils.writeUTF8(path,JSON.stringify(record),{tmpPath:PathUtils.join(dir,"note-"+record.nonce+".tmp")});
+    });
+  };
+  const schedule=()=>{win.clearTimeout(pending);pending=win.setTimeout(sync,140);};
+  doc.addEventListener("selectionchange",schedule);
+  root.addEventListener("pointerup",schedule);
+  return ()=>{
+    doc.removeEventListener("selectionchange",schedule);
+    root.removeEventListener("pointerup",schedule);
+    win.clearTimeout(pending);clear();
+  };
+}
 async function bind(instance) {
   const iframe = instance?._iframeWindow;
   if (!iframe) return;
   await instance._initPromise;
   if (!running || !Zotero.Notes._editorInstances.includes(instance) || targets.has(instance)) return;
+  try{bindHeadingMath(instance);}catch(e){Zotero.logError(e);}
   const view = iframe.wrappedJSObject?._currentEditorInstance?._editorCore?.view;
   if (!view) return;
   const previous = view.props.handleKeyDown;
   const handler = (_view, event) => browserKey(instance, view, event) || (previous?.(view,event) ?? false);
   const props = Components.utils.cloneInto({handleKeyDown:handler},iframe,{cloneFunctions:true});
   view.setProps(props);
-  const target={view,fn:view.props.handleKeyDown,previous,iframe};
+  const target={view,fn:view.props.handleKeyDown,previous,iframe,outline:notesFeature("outline-edit"),
+    annotations:notesFeature("annotations"),commentControls:notesFeature("comments")};
   targets.set(instance,target);
   target.indent=installVisualIndent(instance,view);
   target.releaseImage=installImageResize(instance,view,iframe);
-  try{target.guide=installContinuousGuides(instance,view,iframe);}catch(e){Zotero.logError(e);}
-  target.comments=installNodeComments(instance,view,iframe);
-  target.releaseDrag=installDrag(instance,view,iframe);
+  try{if(notesFeature("guides"))target.guide=installContinuousGuides(instance,view,iframe);else view.dom.classList.add("zotero-notes-no-guides");}catch(e){Zotero.logError(e);}
+  target.comments=installNodeComments(instance,view,iframe,target.commentControls);
+  try{target.releaseTextSelection=installTextAssistantSelection(view,iframe);}catch(e){Zotero.logError(e);}
+  if(target.outline)target.releaseDrag=installDrag(instance,view,iframe);
   hookBetterNotes();
 }
 function unbind(instance) {
@@ -1089,7 +1148,9 @@ function unbind(instance) {
   const t = targets.get(instance);
   targets.delete(instance);
   if (!t) return;
+  t.view.dom.classList.remove("zotero-notes-no-guides");
   try{t.releaseImage?.();}catch(_){}
+  try{t.releaseTextSelection?.();}catch(_){}
   try {t.comments?.release();} catch (_) {}
   try {t.guide?.release();} catch (_) {}
   try {t.indent?.release();} catch (_) {}
@@ -1146,10 +1207,12 @@ function releaseImageSaveGuard() {
   guardedImageSave = undefined;
 }
 
-async function startup() {
+async function startup({rootURI}) {
+  for(const file of ["heading-math.js","settings.js"])Services.scriptloader.loadSubScript(rootURI+file,globalThis,"UTF-8");
   running = true;
   await Zotero.uiReadyPromise;
   if (!running) return;
+  for(const win of Zotero.getMainWindows())mountNotesMenu(win);
   installImageSaveGuard();
   const notes = Zotero.Notes;
   oldRegister = notes.registerEditorInstance;
@@ -1173,6 +1236,7 @@ async function startup() {
 function shutdown() {
   running = false;
   releaseImageSaveGuard();
+  for(const win of Zotero.getMainWindows())onMainWindowUnload({window:win});
   const notes = Zotero.Notes;
   if (notes?.registerEditorInstance === register && oldRegister) notes.registerEditorInstance = oldRegister;
   if (notes?.unregisterEditorInstance === unregister && oldUnregister) notes.unregisterEditorInstance = oldUnregister;
